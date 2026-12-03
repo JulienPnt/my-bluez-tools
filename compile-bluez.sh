@@ -35,6 +35,7 @@ readonly RED="\033[31m"
 # database (compile_commands.json) may be wrong or incomplete.
 readonly MIN_BEAR_TOP_VERSION=3
 
+readonly DEFAULT_CHECK=1
 # Default BlueZ source directory. Overridable with --folder.
 readonly DEFAULT_BLUEZ_DIR="${HOME}/bluez"
 
@@ -117,22 +118,16 @@ check_bear_is_upper_3_version() {
 # non-zero code per missing/unsuitable tool so the caller can tell them apart.
 check_tools() {
   check_ccache_exists
-  if [[ ${?} -ne 0 ]]; then
+  if ! check_ccache_exists; then
     err "ccache is not installed"
     return 1
-  fi
-  check_mold_exists
-  if [[ ${?} -ne 0 ]]; then
+  elif ! check_mold_exists; then
     err "mold is not installed"
     return 2
-  fi
-  check_bear_exists
-  if [[ ${?} -ne 0 ]]; then
+  elif ! check_bear_exists; then
     err "bear is not installed"
     return 3
-  fi
-  check_bear_is_upper_3_version
-  if [[ ${?} -ne 0 ]]; then
+  elif ! check_bear_is_upper_3_version; then
     err "bear version is lower than ${MIN_BEAR_TOP_VERSION}.0.0 version"
     return 4
   fi
@@ -167,6 +162,8 @@ Compile BlueZ as fast as possible using ccache, mold and bear.
 Options:
   -f, --folder <BLUEZ_FOLDER>   Path to the BlueZ source tree.
                                 Default: ${DEFAULT_BLUEZ_DIR}
+  -nc, --no-check               Compile without runing unit tests
+                                Default: ${DEFAULT_CHECK}
   -h, --help                    Show this help and exit.
 
 What the script does:
@@ -188,27 +185,34 @@ EOF
 # Parses command line arguments into the global BLUEZ_DIR.
 # Returns 0 to continue, 1 to stop with an error, 2 to stop successfully
 # (e.g. after printing --help).
+CHECK=${DEFAULT_CHECK}
 BLUEZ_DIR="${DEFAULT_BLUEZ_DIR}"
+HELP=0
 parse_args() {
   while [[ ${#} -gt 0 ]]; do
     case "${1}" in
-      -f | --folder)
-        if [[ -z "${2}" ]]; then
-          err "Option ${1} requires an argument"
-          return 1
-        fi
-        BLUEZ_DIR="${2}"
-        shift 2
-        ;;
-      -h | --help)
-        usage
-        return 2
-        ;;
-      *)
-        err "Unknown option: ${1}"
-        usage
+    -f | --folder)
+      if [[ -z "${2}" ]]; then
+        err "Option ${1} requires an argument"
         return 1
-        ;;
+      fi
+      BLUEZ_DIR="${2}"
+      shift 2
+      ;;
+    -nc | --no-check)
+      CHECK=0
+      shift
+      ;;
+    -h | --help)
+      usage
+      HELP=1
+      return 0
+      ;;
+    *)
+      err "Unknown option: ${1}"
+      usage
+      return 1
+      ;;
     esac
   done
   return 0
@@ -219,74 +223,79 @@ parse_args() {
 # ----------------------------------------------------------------------------
 
 main() {
-  parse_args "${@}"
-  local -r parse_rc=${?}
   # 2 means "handled, exit success" (e.g. --help was printed).
-  if [[ ${parse_rc} -eq 2 ]]; then
-    return 0
-  fi
-  if [[ ${parse_rc} -ne 0 ]]; then
+  if ! parse_args "${@}"; then
     return 1
+  elif [[ ${HELP} -eq 1 ]]; then
+    return 0
   fi
 
   local -r N_PROC="$(nproc)"
   local -r LDFLAGS_OPTS="-fuse-ld=mold"
   local -r CC_OPTS="ccache gcc"
 
-  check_tools
-  if [[ ${?} -ne 0 ]]; then
-    return 1
+  if ! check_tools; then
+    return 2
   fi
   info "Tools checking is OK"
 
   if [[ ! -d "${BLUEZ_DIR}" ]]; then
     err "BlueZ folder does not exist: ${BLUEZ_DIR}"
-    return 2
+    return 3
   fi
 
-  check_ell "${BLUEZ_DIR}"
-  if [[ ${?} -ne 0 ]]; then
-    return 2
+  if ! check_ell "${BLUEZ_DIR}"; then
+    return 4
   fi
 
-  cd "${BLUEZ_DIR}" || {
+  if [[ -f "${BLUEZ_DIR}" ]]; then
     err "Cannot enter BlueZ folder: ${BLUEZ_DIR}"
-    return 2
-  }
+    return 5
+  fi
 
-  # Save the current CC/LDFLAGS so we can restore the caller's environment on
-  # exit, then override them to route through ccache + mold.
-  local -r cc_backend="${CC}"
-  local -r ldflags_backend="${LDFLAGS}"
   export CC="${CC_OPTS}"
   export LDFLAGS="${LDFLAGS_OPTS}"
 
   info "Launch compilation with CC=${CC} and LDFLAGS=${LDFLAGS}"
   info "Configure is running: tail -f ${LOGS_CONFIGURE} to check logs"
-  ./bootstrap-configure &>"${LOGS_CONFIGURE}"
-  if [[ ${?} -ne 0 ]]; then
+  if ! (cd "${BLUEZ_DIR}" && ./bootstrap-configure &>"${LOGS_CONFIGURE}"); then
     err "Bootstrap-configure failed"
-    export CC="${cc_backend}"
-    export LDFLAGS="${ldflags_backend}"
-    return 3
+    return 6
   fi
 
-  info "Make is running: tail -f ${LOGS_MAKE} to check logs"
-  bear -- make -j"${N_PROC}" &>"${LOGS_MAKE}"
-  if [[ ${?} -ne 0 ]]; then
-    err "Make failed"
-    export CC="${cc_backend}"
-    export LDFLAGS="${ldflags_backend}"
-    return 4
+  info "Compilation is running: tail -f ${LOGS_MAKE} to check logs"
+  if ! (cd "${BLUEZ_DIR}" && bear -- make -j"${N_PROC}" &>"${LOGS_MAKE}"); then
+    err "Compilation failed"
+    return 7
   fi
 
-  # Restore the caller's environment.
-  export CC="${cc_backend}"
-  export LDFLAGS="${ldflags_backend}"
+  if [[ ${CHECK} -eq 0 ]]; then
+    return 0
+  fi
 
-  info "BlueZ compiled successfully in ${BLUEZ_DIR}"
+  # `make check` command fails in parrallel task
+  # namely `make check -j8` -> systematically fails
+  info "Unit test is running"
+  if ! (cd "${BLUEZ_DIR}" && make check &>>"${LOGS_MAKE}"); then
+    err "Unit tests failed"
+    return 9
+  fi
+  info "Unit test passed"
   return 0
 }
 
+# Save the current CC/LDFLAGS so we can restore the caller's environment on
+# exit, then override them to route through ccache + mold.
+readonly CC_BACKEND="${CC}"
+readonly LDFLAGS_BACKEND="${LDFLAGS}"
 main "${@}"
-exit ${?}
+readonly STATUS=${?}
+
+if [[ ${STATUS} -eq 0 ]]; then
+  info "BlueZ compiled successfully in ${BLUEZ_DIR}"
+else
+  err "BlueZ compilation failed in ${BLUEZ_DIR}"
+fi
+export CC="${CC_BACKEND}"
+export LDFLAGS="${LDFLAGS_BACKEND}"
+exit ${STATUS}
